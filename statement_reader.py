@@ -296,7 +296,8 @@ _SEC_IN = re.compile(r"deposits|additions|credits|money in|incoming|payments?,? 
 _SEC_OUT = re.compile(r"withdrawals|debits|checks paid|purchase|new charges|card transactions|electronic payments|"
                       r"fees|interest charged|cash advances|money out|outgoing|atm", re.I)
 _IN_WORDS = re.compile(r"deposit|payroll|dir dep|direct dep|salary|refund|interest paid|transfer from|credit\b|reversal", re.I)
-_SKIP = re.compile(r"^(total|subtotal|beginning|ending|opening|closing|previous|new) |balance (forward|brought)", re.I)
+_SKIP = re.compile(r"^(sub)?total\b|^(beginning|ending|opening|closing|previous|new|statement) balance|"
+                   r"balance (forward|brought)", re.I)
 
 
 def _pdf_date(s, end):
@@ -320,8 +321,28 @@ def _pdf_date(s, end):
     return _ok(y, mo, dy)
 
 
+_BAL = r"[^$\n]{0,40}?\$?\s?(-?\$?[\d,]+\.\d{2})"
+_BAL_START = re.compile(r"(?:beginning|opening|previous|starting) balance" + _BAL, re.I)
+_BAL_END = re.compile(r"(?:ending|closing|new|statement) balance" + _BAL, re.I)
+
+
+def balance_check(text, rows, is_card):
+    """Compares what was read with the statement's own opening and closing balances.
+    Returns the difference in dollars (0.0 means every dollar is accounted for), or None if
+    the statement doesn't show both balances."""
+    a, b = _BAL_START.search(text), _BAL_END.search(text)
+    if not (a and b):
+        return None
+    start, end = parse_num(a[1]), parse_num(b[1])
+    if start is None or end is None:
+        return None
+    expected = (start - end) if is_card else (end - start)  # card balances grow with spending
+    return round(sum(t["amt"] for t in rows) - expected, 2) + 0.0
+
+
 def parse_pdf_text(text):
-    """Returns (transactions, is_card, last4). Each transaction has its sign settled."""
+    """Returns (transactions, is_card, last4, check). Each transaction has its sign settled.
+    check is the gap between what was read and the statement's balances (see balance_check)."""
     end = None
     m = _PERIOD.search(text)
     if m:
@@ -377,7 +398,7 @@ def parse_pdf_text(text):
         else:
             amt = mag if _IN_WORDS.search(desc) else -mag
         out.append({"d": d, "desc": desc, "amt": round(amt, 2), "bank": ""})
-    return out, is_card, last4
+    return out, is_card, last4, balance_check(text, out, is_card)
 
 
 # --------------------------------------------------------------------------
@@ -542,15 +563,20 @@ class Model:
         if len(re.sub(r"\s", "", text)) < 40:
             return ("%s: this PDF is a scanned image with no text in it, so it can't be read. "
                     "Download the CSV or QFX export from your bank instead." % path.name)
-        rows, is_card, last4 = parse_pdf_text(text)
+        rows, is_card, last4, check = parse_pdf_text(text)
         acct = re.sub(r"_+", " ", path.stem)[:28] + (" ··" + last4 if last4 else "")
         f = {"id": new_id(), "name": path.name, "kind": "pdf", "acct": acct, "on": True, "raw": rows,
-             "flip": False, "card": is_card, "skip": 0, "sample": False}
+             "flip": False, "card": is_card, "skip": 0, "sample": False, "check": check}
         f["base"] = [dict(t) for t in rows]
         self.files.append(f)
         if not rows:
             return ("%s: no transaction lines were found. This statement's layout isn't one the reader "
                     "recognises yet; the CSV or QFX export from the same bank will work." % path.name)
+        if check:
+            return ("%s: read %d transactions, but they come to %s %s than the statement's balances say. "
+                    "Some lines were probably missed; check this file against the paper statement, or use the "
+                    "bank's CSV or QFX export." % (path.name, len(rows), money(abs(check)),
+                                                     "more" if check > 0 else "less"))
         return None
 
     def add_text(self, name, text, sample=False):
@@ -1592,6 +1618,9 @@ class App(tk.Tk):
                 info.append("read from OFX")
             if f["kind"] == "pdf":
                 info.append("read from PDF" + (" (card statement)" if f.get("card") else ""))
+                ck = f.get("check")
+                if ck is not None:
+                    info.append("matches statement balances" if not ck else "OFF by %s vs statement" % money(abs(ck)))
             if f.get("skip"):
                 info.append("%d rows skipped" % f["skip"])
             if f.get("flip"):
