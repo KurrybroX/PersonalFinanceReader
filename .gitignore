@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# never commit bank exports
+*.csv
+*.ofx
+*.qfx
+*.qbo
+.statement_reader/
