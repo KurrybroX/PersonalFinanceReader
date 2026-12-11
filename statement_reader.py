@@ -2,13 +2,14 @@
 """
 Statement reader - a private, offline reader for bank and credit card exports.
 
-Reads CSV, OFX, QFX and QBO files, merges them, skips duplicates, and lets you
+Reads CSV, OFX, QFX and QBO exports and PDF statements, merges them, skips duplicates, and lets you
 label every merchant descriptor with a clean name, a category and flags
 (recurring, transfer, business, hidden). Nothing is sent anywhere.
 
 Run:   python statement_reader.py
 Needs: Python 3.8+ with tkinter (included with the python.org installers for
        Windows and macOS; on Linux install the python3-tk package).
+       For PDF statements also:  pip install pdfplumber
 
 Your data is kept in ~/.statement_reader/ (rules.json and files.json).
 """
@@ -254,6 +255,121 @@ def parse_ofx(text):
 
 
 # --------------------------------------------------------------------------
+# PDF statements
+# --------------------------------------------------------------------------
+
+class PdfError(Exception):
+    pass
+
+
+def pdf_text(path):
+    """Text of a PDF, page by page, with line breaks kept. Uses pdfplumber, else pypdf."""
+    try:
+        import pdfplumber
+        with pdfplumber.open(str(path)) as pdf:
+            return "\n".join((p.extract_text(x_tolerance=1.5, y_tolerance=3) or "") for p in pdf.pages)
+    except ImportError:
+        pass
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise PdfError("reading PDFs needs one extra package. In a terminal run:  pip install pdfplumber")
+    try:
+        return "\n".join((p.extract_text() or "") for p in PdfReader(str(path)).pages)
+    except Exception as e:  # damaged or password-protected files
+        raise PdfError("couldn't be opened (%s)." % e)
+
+
+_MON = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?"
+_D_NUM = r"\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?"
+_D_TXT = _MON + r"\s+\d{1,2}(?:,?\s+\d{4})?"
+_DATE = "(?:%s|%s)" % (_D_NUM, _D_TXT)
+_AMT = r"\(?-?\$?\s?-?\d{1,3}(?:,\d{3})*\.\d{2}\)?-?(?:\s?(?:CR|DR))?"
+_TX_LINE = re.compile(r"^(%s)\s+(?:(%s)\s+)?(.+?)\s+(%s)(?:\s+(%s))?\s*$" % (_DATE, _DATE, _AMT, _AMT), re.I)
+_PERIOD = re.compile(r"(%s|%s)\s*(?:-|–|to|through|thru)\s*(%s|%s)" % (
+    r"\d{1,2}/\d{1,2}/\d{2,4}", _MON + r"\s+\d{1,2},?\s+\d{4}", r"\d{1,2}/\d{1,2}/\d{2,4}", _MON + r"\s+\d{1,2},?\s+\d{4}"), re.I)
+
+_CARD_HINT = re.compile(r"credit card|card ?member|minimum payment|credit limit|available credit|new balance", re.I)
+_SEC_IN = re.compile(r"deposits|additions|credits|money in|incoming|payments?,? (and )?(other )?credits|refunds", re.I)
+_SEC_OUT = re.compile(r"withdrawals|debits|checks paid|purchase|new charges|card transactions|electronic payments|"
+                      r"fees|interest charged|cash advances|money out|outgoing|atm", re.I)
+_IN_WORDS = re.compile(r"deposit|payroll|dir dep|direct dep|salary|refund|interest paid|transfer from|credit\b|reversal", re.I)
+_SKIP = re.compile(r"^(total|subtotal|beginning|ending|opening|closing|previous|new) |balance (forward|brought)", re.I)
+
+
+def _pdf_date(s, end):
+    """Date on a statement line. Lines without a year take it from the statement period end."""
+    s = s.strip().rstrip(",")
+    d = parse_date(s)
+    if d and (re.search(r"\d{4}", s) or re.search(r"\d+[/-]\d+[/-]\d+", s)):
+        return d
+    m = re.match(r"^(\d{1,2})[/-](\d{1,2})$", s)
+    if m:
+        mo, dy = int(m[1]), int(m[2])
+    else:
+        try:
+            t = datetime.strptime(re.sub(r"\.", "", s)[:3].title() + " " + s.split()[-1], "%b %d")
+        except ValueError:
+            return ""
+        mo, dy = t.month, t.day
+    y = end.year if end else date.today().year
+    if end and mo > end.month:
+        y -= 1  # a December charge on a January statement
+    return _ok(y, mo, dy)
+
+
+def parse_pdf_text(text):
+    """Returns (transactions, is_card, last4). Each transaction has its sign settled."""
+    end = None
+    m = _PERIOD.search(text)
+    if m:
+        e = parse_date(m[2])
+        end = date.fromisoformat(e) if e else None
+    if not end:
+        m = re.search(r"(?:closing|statement|ending)\s+date[:\s]+(%s)" % _DATE, text, re.I)
+        if m and parse_date(m[1]):
+            end = date.fromisoformat(parse_date(m[1]))
+    is_card = bool(_CARD_HINT.search(text))
+    m = re.search(r"account(?:\s+number|\s+ending(?:\s+in)?|\s+no\.?|\s*#)?[:\s]*[\dxX*•\-\s]{0,16}?(\d{4})\b", text, re.I)
+    last4 = m[1] if m else ""
+
+    out, section = [], 0  # +1 money in, -1 money out, 0 unknown
+    for raw in text.splitlines():
+        line = re.sub(r"\s+", " ", raw).strip()
+        if not line:
+            continue
+        tm = _TX_LINE.match(line)
+        if not tm:
+            if len(line) < 70 and not re.search(r"\d+\.\d{2}", line):
+                if _SEC_IN.search(line) and not _SEC_OUT.search(line):
+                    section = 1
+                elif _SEC_OUT.search(line):
+                    section = -1
+            continue
+        d = _pdf_date(tm[1], end)
+        desc = tm[3].strip(" -*")
+        if not d or _SKIP.search(desc) or not re.search(r"[A-Za-z]", desc):
+            continue
+        amt_s = tm[4]
+        v = parse_num(amt_s)
+        if v is None:
+            continue
+        printed_neg = v < 0 or bool(re.search(r"\bCR\b", amt_s, re.I))
+        mag = abs(v)
+        if is_card:
+            # card statements print charges as positive and credits as negative
+            amt = mag if (printed_neg or section == 1) else -mag
+        elif printed_neg:
+            amt = -mag
+        elif section:
+            amt = mag * section
+        else:
+            amt = mag if _IN_WORDS.search(desc) else -mag
+        out.append({"d": d, "desc": desc, "amt": round(amt, 2), "bank": ""})
+    return out, is_card, last4
+
+
+# --------------------------------------------------------------------------
 # Names, rules, recurring
 # --------------------------------------------------------------------------
 
@@ -382,7 +498,12 @@ class Model:
         self.files = [f for f in self.files if not f.get("sample")]
         for p in paths:
             p = Path(p)
-            if p.suffix.lower() in (".xls", ".xlsx", ".pdf", ".numbers"):
+            if p.suffix.lower() == ".pdf":
+                w = self.add_pdf(p)
+                if w:
+                    warnings.append(w)
+                continue
+            if p.suffix.lower() in (".xls", ".xlsx", ".numbers"):
                 warnings.append(f"{p.name}: save it as CSV from your bank's site or a spreadsheet app, then add it again.")
                 continue
             try:
@@ -401,6 +522,25 @@ class Model:
                 warnings.append(w)
         self.save_files()
         return warnings
+
+    def add_pdf(self, path):
+        try:
+            text = pdf_text(path)
+        except PdfError as e:
+            return "%s: %s" % (path.name, e)
+        if len(re.sub(r"\s", "", text)) < 40:
+            return ("%s: this PDF is a scanned image with no text in it, so it can't be read. "
+                    "Download the CSV or QFX export from your bank instead." % path.name)
+        rows, is_card, last4 = parse_pdf_text(text)
+        acct = re.sub(r"_+", " ", path.stem)[:28] + (" ··" + last4 if last4 else "")
+        f = {"id": new_id(), "name": path.name, "kind": "pdf", "acct": acct, "on": True, "raw": rows,
+             "flip": False, "card": is_card, "skip": 0, "sample": False}
+        f["base"] = [dict(t) for t in rows]
+        self.files.append(f)
+        if not rows:
+            return ("%s: no transaction lines were found. This statement's layout isn't one the reader "
+                    "recognises yet; the CSV or QFX export from the same bank will work." % path.name)
+        return None
 
     def add_text(self, name, text, sample=False):
         fid = new_id()
@@ -963,8 +1103,8 @@ class App(tk.Tk):
         self.t_fl.master.pack(fill="both", expand=True)
         self.t_fl.bind("<Double-1>", lambda e: self.columns_dialog())
         self.l_fl = ttk.Label(fl, style="Muted.TLabel", justify="left",
-                              text="CSV, OFX, QFX and QBO exports from most US banks and card issuers work. Excel and PDF "
-                                   "statements need saving as CSV first.\nImported transactions and your rules are kept in "
+                              text="CSV, OFX, QFX, QBO and PDF statements from most US banks and card issuers work. "
+                                   "Exports beat PDFs when your bank offers both. Excel files need saving as CSV first.\nImported transactions and your rules are kept in "
                                    + str(self.m.dir) + " on this computer only.")
         self.l_fl.pack(fill="x", pady=(10, 0))
 
@@ -1439,6 +1579,8 @@ class App(tk.Tk):
                 info.append("sample data")
             if f["kind"] == "ofx":
                 info.append("read from OFX")
+            if f["kind"] == "pdf":
+                info.append("read from PDF" + (" (card statement)" if f.get("card") else ""))
             if f.get("skip"):
                 info.append("%d rows skipped" % f["skip"])
             if f.get("flip"):
@@ -1456,7 +1598,7 @@ class App(tk.Tk):
 
     def add_files(self):
         paths = filedialog.askopenfilenames(parent=self, title="Add bank or card exports", filetypes=[
-            ("Bank exports", "*.csv *.CSV *.ofx *.OFX *.qfx *.QFX *.qbo *.QBO *.txt"), ("All files", "*.*")])
+            ("Bank exports and statements", "*.csv *.CSV *.ofx *.OFX *.qfx *.QFX *.qbo *.QBO *.pdf *.PDF *.txt"), ("All files", "*.*")])
         if not paths:
             return
         warnings = self.m.add_paths(paths)
@@ -1499,6 +1641,15 @@ class App(tk.Tk):
     def columns_dialog(self):
         f = self._sel_file()
         if not f:
+            return
+        if f["kind"] == "pdf":
+            if messagebox.askyesno("Flip signs", "PDF statements are read automatically.\n\nIf charges from %s are "
+                                   "showing up as money in (or deposits as money out), flip the signs for this file?"
+                                   % f["name"], parent=self):
+                f["flip"] = not f.get("flip")
+                f["base"] = [dict(t, amt=-t["amt"]) if f["flip"] else dict(t) for t in f["raw"]]
+                self.m.save_files()
+                self.refresh_all()
             return
         if f["kind"] != "csv":
             messagebox.showinfo("Statement reader", "OFX, QFX and QBO files are read automatically.", parent=self)
