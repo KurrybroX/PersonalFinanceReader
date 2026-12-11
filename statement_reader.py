@@ -40,7 +40,7 @@ DATA_DIR = Path.home() / ".statement_reader"
 
 CATS = ["Groceries", "Dining", "Gas", "Transport", "Shopping", "Subscriptions",
         "Utilities", "Housing", "Insurance", "Health", "Income", "Transfer",
-        "Cash", "Fees"]
+        "Cash", "Fees", "Bills", "Friends & family"]
 
 KW = [(c, re.compile(p, re.I)) for c, p in [
     ("Transfer", r"transfer|payment thank|thank you|autopay|online payment|e-?payment|payment to (credit )?card|card payment|credit card (pmt|payment)|crcardpmt|zelle|venmo|cash app|paypal inst"),
@@ -413,8 +413,39 @@ def titlecase(w):
     return re.sub(r"(^|[\s&'.-])([a-z])", lambda m: m[1] + m[2].upper(), w.lower())
 
 
+def _person(name):
+    """'MICHELLE P HAMILTON' -> 'Michelle Hamilton' (middle initials dropped so one person stays one name)."""
+    words = [w for w in re.sub(r"[^A-Za-z' -]", " ", name).split() if len(w) > 1]
+    return titlecase(" ".join(words[:4]))
+
+
+_P2P = [
+    # Zelle payment to MICHAEL COALSON Conf# ...   /   Zelle payment from X for "stuff"; Conf# ...
+    (re.compile(r"\bzelle\b(?:\s+(?:payment|transfer))?\s+(to|from)\s+(.+?)(?:\s+for\s+\S.*|;.*|\s+conf(?:irmation)?#?.*|\s+on\s+\d.*)?$", re.I),
+     lambda m: "Zelle %s %s" % (m[1].lower(), _person(m[2]))),
+    # VENMO *JANE DOE / VENMO*RILEY K 12/07 ... PMNT RCVD
+    (re.compile(r"\bvenmo\s*\*\s*([a-z][a-z .'-]*?)(?=\s+\d|\s+pmnt|\s+payment|\s*$)", re.I),
+     lambda m: "Venmo %s" % _person(m[1])),
+    # CASH APP*JOHN SMITH
+    (re.compile(r"\bcash\s?app\s*\*\s*([a-z][a-z .'-]*?)(?=\s+\d|\s*$)", re.I),
+     lambda m: "Cash App %s" % _person(m[1])),
+    # Online Banking transfer from SAV 0565 / Mobile Banking payment to CRD 7270
+    (re.compile(r"\b(?:online|mobile)\s+banking\s+(transfer|payment)\s+(to|from)\s+([a-z]{2,4})\s+(\d{4})", re.I),
+     lambda m: "%s %s %s %s" % (m[1].title(), m[2].lower(), m[3].upper(), m[4])),
+    # ACH transfer to KEVIN RILEY Requested on ...
+    (re.compile(r"\bach\s+transfer\s+(to|from)\s+(.+?)(?=\s+requested|\s+on\s+\d|\s+conf|$)", re.I),
+     lambda m: "ACH transfer %s %s" % (m[1].lower(), _person(m[2]))),
+]
+
+
 @lru_cache(maxsize=None)
 def merchant(s):
+    for rx, fmt in _P2P:
+        m = rx.search(s)
+        if m:
+            name = fmt(m).strip()
+            if len(name.split()) >= 3 or "Venmo" in name or "Cash App" in name:
+                return name
     t = _PREFIX.sub("", s.upper(), count=1)
     t = re.sub(r"[#*]\S*", " ", t)
     t = re.sub(r"\b\d{1,2}/\d{1,2}(/\d{2,4})?\b", " ", t)
@@ -488,7 +519,7 @@ def clean_rule(r):
 class Model:
     def __init__(self, data_dir=DATA_DIR):
         self.dir = Path(data_dir)
-        self.files, self.rules, self.extra_cats = [], [], []
+        self.files, self.rules, self.extra_cats, self.overrides = [], [], [], {}
         self.all, self.groups, self.dups = [], {}, 0
 
     # storage --------------------------------------------------------------
@@ -508,12 +539,14 @@ class Model:
         r = self._read("rules.json", {})
         self.rules = [clean_rule(x) for x in r.get("rules", []) if x.get("match")]
         self.extra_cats = [str(c) for c in r.get("categories", [])]
+        self.overrides = {str(k): v for k, v in r.get("overrides", {}).items() if isinstance(v, dict)}
         self.files = [f for f in self._read("files.json", []) if isinstance(f, dict) and "base" in f]
         self.sort_rules()
 
     def save_rules(self):
         self.sort_rules()
-        self._write("rules.json", {"rules": self.rules, "categories": self.extra_cats})
+        self._write("rules.json", {"rules": self.rules, "categories": self.extra_cats,
+                                   "overrides": self.overrides})
 
     def save_files(self):
         self._write("files.json", [f for f in self.files if not f.get("sample")])
@@ -632,6 +665,12 @@ class Model:
                          rec=bool(r and r["rec"]), biz=bool(r and r["biz"]), ign=bool(r and r["ign"]),
                          g=("r:" + r["id"]) if r else ("k:" + x["key"]))
                 x["xfer"] = (r["xfer"] or r["cat"] == "Transfer") if r else ac == "Transfer"
+                x["tid"] = k
+                ov = self.overrides.get(k)
+                x["ov"] = ov
+                if ov and ov.get("cat"):
+                    x["cat"] = ov["cat"]
+                    x["xfer"] = ov["cat"] == "Transfer"
                 self.all.append(x)
         self.groups = {}
         for t in self.all:
@@ -750,6 +789,8 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.sel = None
         self._loaded_sel = None
+        self._quiet = False
+        self.ctx_tid = None
         self.loading = False
         self.tx_sort = ("d", True)
         self.tx_rows = []
@@ -988,7 +1029,8 @@ class App(tk.Tk):
             self.t_tx.bind(seq, self._tx_menu)
         self.l_tx = ttk.Label(tx, style="Muted.TLabel")
         self.l_tx.pack(fill="x", pady=(8, 0))
-        ttk.Label(tx, text="Double-click a row to label its descriptor. Right-click to change its category.",
+        ttk.Label(tx, text="Double-click a row to label its descriptor. Right-click to change its category, for every "
+                           "transaction like it or for just that one.",
                   style="Muted.TLabel").pack(fill="x")
 
     def _debounce(self, fn):
@@ -1040,7 +1082,7 @@ class App(tk.Tk):
         self.v_dq = tk.StringVar()
         dq = ttk.Entry(left, textvariable=self.v_dq)
         dq.pack(fill="x", pady=8)
-        self.v_dq.trace_add("write", lambda *a: self._debounce(self._dtab_changed))
+        self.v_dq.trace_add("write", lambda *a: None if self._quiet else self._debounce(self._dtab_changed))
         self.t_de = self._tree(left, [("st", "", 26), ("name", "Name", 160), ("cat", "Category", 100),
                                       ("n", "Count", 56), ("total", "Total", 96)], height=12)
         self.t_de.master.pack(fill="both", expand=True)
@@ -1056,8 +1098,11 @@ class App(tk.Tk):
         self.e_raws = tk.Listbox(r, height=4, relief="flat", bg=CARD, fg=INK, highlightthickness=0,
                                  activestyle="none", selectbackground=CARD, selectforeground=INK, font=self.f_s)
         self.e_raws.grid(row=2, column=0, columnspan=3, sticky="ew")
-        self.e_stats = ttk.Label(r)
-        self.e_stats.grid(row=3, column=0, columnspan=3, sticky="w", pady=6)
+        sf = ttk.Frame(r)
+        sf.grid(row=3, column=0, columnspan=3, sticky="ew", pady=6)
+        self.e_stats = ttk.Label(sf)
+        self.e_stats.pack(anchor="w")
+        self.e_ctx = tk.Label(sf, bg=PINK, fg=INK, anchor="w", justify="left", padx=10, pady=5, font=self.f_b)
         self.e_hint = tk.Label(r, bg=ACCENT, fg="white", anchor="w", padx=10, pady=6, font=self.f_b)
         self.e_hint.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
 
@@ -1321,7 +1366,7 @@ class App(tk.Tk):
         tv = self.t_tx
         tv.delete(*tv.get_children())
         for i, t in enumerate(rows):
-            flags = ", ".join(x for x, on in (("Recurring", t["rec"]), ("Business", t["biz"]),
+            flags = ", ".join(x for x, on in (("Just this one", bool(t["ov"])), ("Recurring", t["rec"]), ("Business", t["biz"]),
                                               ("Transfer", t["xfer"]), ("Not reviewed", not t["rule"])) if on)
             tags = (("xfer",) if t["xfer"] else ()) + (("pos",) if t["amt"] > 0 else ())
             tv.insert("", "end", iid=str(i), tags=tags, values=(
@@ -1346,7 +1391,16 @@ class App(tk.Tk):
         t = self.tx_rows[int(iid)]
         g = self.m.groups[t["g"]]
         menu = tk.Menu(self, tearoff=False)
-        menu.add_command(label="Label this descriptor…", command=lambda: self.open_descriptor(t["g"]))
+        menu.add_command(label="Label this descriptor…", command=lambda: self.open_descriptor(t["g"], t["tid"]))
+        one = tk.Menu(menu, tearoff=False)
+        cur = (t["ov"] or {}).get("cat")
+        for c in self.m.all_cats():
+            one.add_command(label=("✓ " if c == cur else "   ") + c, command=lambda c=c: self._one_cat(t, c))
+        menu.add_cascade(label="Set category for just this one", menu=one)
+        if t["ov"]:
+            menu.add_command(label="Undo “just this one” (use %s again)" % (t["rule"] or {}).get("cat", t["auto"]),
+                             command=lambda: self._one_cat(t, None))
+        menu.add_separator()
         sub = tk.Menu(menu, tearoff=False)
         for c in self.m.all_cats():
             sub.add_command(label=("✓ " if c == t["cat"] else "   ") + c, command=lambda c=c: self._quick_cat(g, c))
@@ -1359,6 +1413,16 @@ class App(tk.Tk):
             menu.tk_popup(e.x_root, e.y_root)
         finally:
             menu.grab_release()
+
+    def _one_cat(self, t, c):
+        if c is None:
+            self.m.overrides.pop(t["tid"], None)
+        else:
+            self.m.overrides[t["tid"]] = {"cat": c}
+            if c not in self.m.all_cats():
+                self.m.extra_cats.append(c)
+        self.m.save_rules()
+        self.refresh_all()
 
     def _quick_cat(self, g, c):
         patch = {"cat": c}
@@ -1373,18 +1437,25 @@ class App(tk.Tk):
     def _open_tx(self):
         sel = self.t_tx.selection()
         if sel:
-            self.open_descriptor(self.tx_rows[int(sel[0])]["g"])
+            t = self.tx_rows[int(sel[0])]
+            self.open_descriptor(t["g"], t["tid"])
 
     def _open_from(self, tree):
         sel = tree.selection()
         if sel and sel[0] in self.m.groups:
             self.open_descriptor(sel[0])
 
-    def open_descriptor(self, k):
+    def open_descriptor(self, k, tid=None):
         self.sel = k
+        self.ctx_tid = tid
         g = self.m.groups.get(k)
         self.v_dtab.set("todo" if g and not g["rule"] else "all")
+        self._quiet = True  # clearing the search box must not reset the selection
         self.v_dq.set("")
+        self._quiet = False
+        if self._q_after:  # nor may a search that is still waiting to run
+            self.after_cancel(self._q_after)
+            self._q_after = None
         self.nb.select(self.tab_de)
         self.refresh_descriptors(force_editor=True)
 
@@ -1419,6 +1490,7 @@ class App(tk.Tk):
 
     def _dtab_changed(self):
         self.sel = None
+        self.ctx_tid = None
         self.refresh_descriptors(force_editor=True)
 
     def refresh_descriptors(self, force_editor=False):
@@ -1453,6 +1525,7 @@ class App(tk.Tk):
         s = self.t_de.selection()
         if s and s[0] != self._loaded_sel:
             self.sel = s[0]
+            self.ctx_tid = None
             self.load_editor()
 
     def load_editor(self):
@@ -1463,6 +1536,7 @@ class App(tk.Tk):
             self.e_raws.delete(0, "end")
             self.t_recent.delete(*self.t_recent.get_children())
             if not g:
+                self.e_ctx.pack_forget()
                 self.e_status["text"] = ""
                 self.e_title["text"] = "Pick a descriptor on the left"
                 self.e_stats["text"] = ""
@@ -1485,6 +1559,13 @@ class App(tk.Tk):
                 parts.append("in " + money(g["inn"]))
             parts.append("%s – %s" % (nice_date(ds[0]), nice_date(ds[-1])))
             self.e_stats["text"] = "   ·   ".join(parts)
+            ctx = next((t for t in g["tx"] if t["tid"] == self.ctx_tid), None) if self.ctx_tid else None
+            if ctx:
+                self.e_ctx["text"] = "You opened this from:  %s   %s   %s" % (
+                    nice_date(ctx["d"], True), money(ctx["amt"]), ctx["desc"])
+                self.e_ctx.pack(anchor="w", fill="x", pady=(6, 0))
+            else:
+                self.e_ctx.pack_forget()
             c = cadence(g["tx"])
             if not r["rec"] and looks_recurring(c):
                 self.e_hint["text"] = "Looks recurring: %s, usually %s." % (c["label"].lower(), money(c["med"]))
@@ -1509,9 +1590,14 @@ class App(tk.Tk):
             self.t_note.delete("1.0", "end")
             self.t_note.insert("1.0", r.get("note", ""))
             self.b_forget.state(["!disabled"] if g["rule"] else ["disabled"])
-            for t in sorted(g["tx"], key=lambda t: t["d"], reverse=True)[:40]:
-                self.t_recent.insert("", "end", tags=("pos",) if t["amt"] > 0 else (),
+            recent = sorted(g["tx"], key=lambda t: t["d"], reverse=True)
+            shown = recent[:40] + ([ctx] if ctx and ctx not in recent[:40] else [])
+            for t in shown:
+                self.t_recent.insert("", "end", iid=t["tid"], tags=("pos",) if t["amt"] > 0 else (),
                                      values=(nice_date(t["d"]), t["desc"], t["acct"], money(t["amt"])))
+            if ctx:
+                self.t_recent.selection_set(ctx["tid"])
+                self.t_recent.see(ctx["tid"])
         finally:
             self.loading = False
         self.live_count()
