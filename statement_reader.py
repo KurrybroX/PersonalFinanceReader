@@ -409,8 +409,13 @@ _PREFIX = re.compile(r"^((POS|DEBIT CARD PURCHASE|DEBIT CARD|CHECKCARD|PURCHASE 
                      r"PURCHASE|RECURRING|ACH DEBIT|ACH CREDIT|DBT CRD \d+|SQ \*|TST\* ?|PAYPAL \*|PP\*)\s*)+")
 
 
+_STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
+              "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split())
+_PROCESSOR = re.compile(r"^(?:PAYPAL|PP|SQ|TST|SP|FSP|CTLP|KLARNA|AFFIRM|CKO|BT|IN|PY)\s?\*\s?([A-Z0-9][^*]*)")
+
+
 def titlecase(w):
-    return re.sub(r"(^|[\s&'.-])([a-z])", lambda m: m[1] + m[2].upper(), w.lower())
+    return re.sub(r"(^|[\s&.-])([a-z])", lambda m: m[1] + m[2].upper(), w.lower())
 
 
 def _person(name):
@@ -446,13 +451,21 @@ def merchant(s):
             name = fmt(m).strip()
             if len(name.split()) >= 3 or "Venmo" in name or "Cash App" in name:
                 return name
-    t = _PREFIX.sub("", s.upper(), count=1)
+    t = s.upper()
+    # "PURCHASE 0514 PAYPAL *TICKETMAS 888..." -> the merchant is the part after the processor's star
+    pm = _PROCESSOR.search(re.sub(r"^(PURCHASE|CHECKCARD|RECURRING|POS)\s+\d{4}\s+", "", t))
+    if pm:
+        t = pm[1]
+    t = _PREFIX.sub("", t, count=1)
     t = re.sub(r"[#*]\S*", " ", t)
     t = re.sub(r"\b\d{1,2}/\d{1,2}(/\d{2,4})?\b", " ", t)
     t = re.sub(r"\d{3,}", " ", t)
     t = re.sub(r"[^A-Z&'. ]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    w = " ".join([x for x in t.split(" ") if len(x) > 1 or x == "&"][:3])
+    words = [x for x in t.split(" ") if len(x) > 1 or x == "&"]
+    while len(words) > 1 and words[-1] in _STATES:
+        words.pop()  # trailing state code: "PATREON 888... CA"
+    w = " ".join(words[:3])
     w = re.sub(r"[.&]+$", "", w).strip()
     return titlecase(w) if w else (s[:28] or "Unknown")
 
@@ -668,15 +681,22 @@ class Model:
                 x["tid"] = k
                 ov = self.overrides.get(k)
                 x["ov"] = ov
-                if ov and ov.get("cat"):
-                    x["cat"] = ov["cat"]
-                    x["xfer"] = ov["cat"] == "Transfer"
+                if ov:
+                    if ov.get("name"):
+                        x["name"] = ov["name"]
+                    if ov.get("cat"):
+                        x["cat"] = ov["cat"]
+                        x["xfer"] = ov["cat"] == "Transfer"
+                    if "ign" in ov:
+                        x["ign"] = bool(ov["ign"])
                 self.all.append(x)
         self.groups = {}
         for t in self.all:
             g = self.groups.get(t["g"])
             if g is None:
-                g = self.groups[t["g"]] = {"k": t["g"], "rule": t["rule"], "name": t["name"], "cat": t["cat"],
+                r = t["rule"]
+                g = self.groups[t["g"]] = {"k": t["g"], "rule": r, "name": r["name"] if r else t["key"],
+                                           "cat": r["cat"] if r else t["auto"],
                                            "key": t["key"], "auto": t["auto"], "tx": [], "out": 0.0,
                                            "inn": 0.0, "raws": Counter()}
             g["tx"].append(t)
@@ -1163,8 +1183,12 @@ class App(tk.Tk):
         self.b_forget.pack(side="left")
         ttk.Label(acts, text="   Ctrl+Enter saves and moves on", style="Muted.TLabel").pack(side="left")
 
-        self.t_recent = self._tree(r, [("d", "Date", 90), ("desc", "Bank description", 260), ("acct", "Account", 120),
-                                       ("amt", "Amount", 90)], height=3)
+        self.t_recent = self._tree(r, [("d", "Date", 80), ("desc", "Bank description", 250),
+                                       ("one", "Just this one", 170), ("acct", "Account", 110),
+                                       ("amt", "Amount", 85)], height=3)
+        self.t_recent.bind("<Double-1>", self._recent_edit)
+        for seq in ("<Button-3>", "<Button-2>"):
+            self.t_recent.bind(seq, self._recent_edit)
         self.t_recent.master.grid(row=12, column=0, columnspan=3, sticky="nsew")
         r.rowconfigure(12, weight=1)
 
@@ -1353,6 +1377,7 @@ class App(tk.Tk):
                 return False
             if q:
                 hay = " ".join([t["desc"], t["name"], t["acct"], t["cat"], (t["rule"] or {}).get("note", ""),
+                                (t["ov"] or {}).get("note", ""),
                                 "%.2f" % abs(t["amt"])]).lower()
                 return q in hay
             return True
@@ -1396,6 +1421,7 @@ class App(tk.Tk):
         cur = (t["ov"] or {}).get("cat")
         for c in self.m.all_cats():
             one.add_command(label=("✓ " if c == cur else "   ") + c, command=lambda c=c: self._one_cat(t, c))
+        menu.add_command(label="Edit just this one (name, category, note)…", command=lambda: self.one_dialog(t))
         menu.add_cascade(label="Set category for just this one", menu=one)
         if t["ov"]:
             menu.add_command(label="Undo “just this one” (use %s again)" % (t["rule"] or {}).get("cat", t["auto"]),
@@ -1414,11 +1440,92 @@ class App(tk.Tk):
         finally:
             menu.grab_release()
 
+    def _recent_edit(self, e):
+        iid = self.t_recent.identify_row(e.y)
+        t = next((x for x in self.m.all if x["tid"] == iid), None) if iid else None
+        if t:
+            self.t_recent.selection_set(iid)
+            self.ctx_tid = iid
+            self.one_dialog(t)
+
+    def one_dialog(self, t):
+        """Name, category, note or hide for one transaction, without changing its descriptor's rule."""
+        ov = dict(t["ov"] or {})
+        base_name = t["rule"]["name"] if t["rule"] else t["key"]
+        base_cat = t["rule"]["cat"] if t["rule"] else t["auto"]
+        win = tk.Toplevel(self)
+        win.title("Just this transaction")
+        win.configure(bg=BG)
+        win.transient(self)
+        fr = ttk.Frame(win, padding=18)
+        fr.pack(fill="both", expand=True)
+        fr.columnconfigure(1, weight=1)
+        ttk.Label(fr, text="%s   %s" % (nice_date(t["d"], True), money(t["amt"])), style="H.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(fr, text=t["desc"], style="Muted.TLabel", wraplength=460).grid(row=1, column=0, columnspan=2,
+                                                                             sticky="w", pady=(2, 4))
+        ttk.Label(fr, text="Usually: %s · %s. Changes here apply to this one transaction only." % (base_name, base_cat),
+                  style="Muted.TLabel", wraplength=460).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        v_name = tk.StringVar(value=ov.get("name") or base_name)
+        v_cat = tk.StringVar(value=ov.get("cat") or base_cat)
+        v_ign = tk.BooleanVar(value=bool(ov.get("ign")))
+        ttk.Label(fr, text="Name", style="B.TLabel").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
+        en = ttk.Entry(fr, textvariable=v_name, width=44)
+        en.grid(row=3, column=1, sticky="ew", pady=4)
+        ttk.Label(fr, text="Category", style="B.TLabel").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Combobox(fr, textvariable=v_cat, values=self.m.all_cats()).grid(row=4, column=1, sticky="ew", pady=4)
+        ttk.Label(fr, text="Note", style="B.TLabel").grid(row=5, column=0, sticky="nw", pady=4, padx=(0, 10))
+        note = tk.Text(fr, height=3, width=44, wrap="word", relief="solid", borderwidth=1, font=self.f_base)
+        note.grid(row=5, column=1, sticky="ew", pady=4)
+        note.insert("1.0", ov.get("note", ""))
+        ttk.Checkbutton(fr, text="Hide this transaction everywhere", variable=v_ign).grid(
+            row=6, column=1, sticky="w", pady=(4, 0))
+
+        def save():
+            new = {}
+            name, cat = v_name.get().strip(), v_cat.get().strip()
+            if name and name != base_name:
+                new["name"] = name
+            if cat and cat != base_cat:
+                new["cat"] = cat
+                if cat not in self.m.all_cats():
+                    self.m.extra_cats.append(cat)
+            txt = note.get("1.0", "end").strip()
+            if txt:
+                new["note"] = txt
+            if v_ign.get():
+                new["ign"] = True
+            if new:
+                self.m.overrides[t["tid"]] = new
+            else:
+                self.m.overrides.pop(t["tid"], None)
+            self.m.save_rules()
+            win.destroy()
+            self.refresh_all()
+
+        def clear():
+            self.m.overrides.pop(t["tid"], None)
+            self.m.save_rules()
+            win.destroy()
+            self.refresh_all()
+
+        b = ttk.Frame(fr)
+        b.grid(row=7, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(b, text="Cancel", command=win.destroy).pack(side="right")
+        if t["ov"]:
+            ttk.Button(b, text="Back to usual", command=clear).pack(side="right", padx=8)
+        ttk.Button(b, text="Save", style="Accent.TButton", command=save).pack(side="right", padx=(0, 8))
+        win.bind("<Return>", lambda e: save() if e.widget is not note else None)
+        win.bind("<Escape>", lambda e: win.destroy())
+        en.focus_set()
+        en.select_range(0, "end")
+        win.grab_set()
+
     def _one_cat(self, t, c):
         if c is None:
             self.m.overrides.pop(t["tid"], None)
         else:
-            self.m.overrides[t["tid"]] = {"cat": c}
+            self.m.overrides[t["tid"]] = dict(t["ov"] or {}, cat=c)
             if c not in self.m.all_cats():
                 self.m.extra_cats.append(c)
         self.m.save_rules()
@@ -1593,8 +1700,11 @@ class App(tk.Tk):
             recent = sorted(g["tx"], key=lambda t: t["d"], reverse=True)
             shown = recent[:40] + ([ctx] if ctx and ctx not in recent[:40] else [])
             for t in shown:
+                ov = t["ov"] or {}
+                one = " · ".join(x for x in (ov.get("name"), ov.get("cat"), ov.get("note"),
+                                              "hidden" if ov.get("ign") else "") if x)
                 self.t_recent.insert("", "end", iid=t["tid"], tags=("pos",) if t["amt"] > 0 else (),
-                                     values=(nice_date(t["d"]), t["desc"], t["acct"], money(t["amt"])))
+                                     values=(nice_date(t["d"]), t["desc"], one, t["acct"], money(t["amt"])))
             if ctx:
                 self.t_recent.selection_set(ctx["tid"])
                 self.t_recent.see(ctx["tid"])
@@ -1853,7 +1963,7 @@ class App(tk.Tk):
                 flags = " ".join(x for x, on in (("recurring", t["rec"]), ("transfer", t["xfer"]),
                                                  ("business", t["biz"])) if on)
                 w.writerow([t["d"], t["acct"], t["name"], t["desc"], t["cat"], "%.2f" % t["amt"], flags,
-                            (t["rule"] or {}).get("note", "")])
+                            (t["ov"] or {}).get("note") or (t["rule"] or {}).get("note", "")])
         messagebox.showinfo("Statement reader", "Saved %d transactions." % len(self.tx_rows), parent=self)
 
     def export_rules(self):
