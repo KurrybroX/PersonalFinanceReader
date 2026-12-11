@@ -289,7 +289,9 @@ _TX_LINE = re.compile(r"^(%s)\s+(?:(%s)\s+)?(.+?)\s+(%s)(?:\s+(%s))?\s*$" % (_DA
 _PERIOD = re.compile(r"(%s|%s)\s*(?:-|–|to|through|thru)\s*(%s|%s)" % (
     r"\d{1,2}/\d{1,2}/\d{2,4}", _MON + r"\s+\d{1,2},?\s+\d{4}", r"\d{1,2}/\d{1,2}/\d{2,4}", _MON + r"\s+\d{1,2},?\s+\d{4}"), re.I)
 
-_CARD_HINT = re.compile(r"credit card|card ?member|minimum payment|credit limit|available credit|new balance", re.I)
+_CARD_HINT = re.compile(r"minimum payment due|credit (limit|line)|available credit|payment due date|cash advance limit", re.I)
+_BANK_HINT = re.compile(r"deposits and (other )?additions|checks paid|beginning balance on|withdrawals and|"
+                        r"total deposits|daily (ending )?balance|checking|savings account", re.I)
 _SEC_IN = re.compile(r"deposits|additions|credits|money in|incoming|payments?,? (and )?(other )?credits|refunds", re.I)
 _SEC_OUT = re.compile(r"withdrawals|debits|checks paid|purchase|new charges|card transactions|electronic payments|"
                       r"fees|interest charged|cash advances|money out|outgoing|atm", re.I)
@@ -329,11 +331,11 @@ def parse_pdf_text(text):
         m = re.search(r"(?:closing|statement|ending)\s+date[:\s]+(%s)" % _DATE, text, re.I)
         if m and parse_date(m[1]):
             end = date.fromisoformat(parse_date(m[1]))
-    is_card = bool(_CARD_HINT.search(text))
-    m = re.search(r"account(?:\s+number|\s+ending(?:\s+in)?|\s+no\.?|\s*#)?[:\s]*[\dxX*•\-\s]{0,16}?(\d{4})\b", text, re.I)
+    is_card = bool(_CARD_HINT.search(text)) and not _BANK_HINT.search(text)
+    m = re.search(r"account(?:\s+number|\s+ending(?:\s+in)?|\s+no\.?|\s*#)?[:\s]*[\dxX*•\-\s]{0,20}(\d{4})\b", text, re.I)
     last4 = m[1] if m else ""
 
-    out, section = [], 0  # +1 money in, -1 money out, 0 unknown
+    found, section = [], 0  # +1 money in, -1 money out, 0 unknown
     for raw in text.splitlines():
         line = re.sub(r"\s+", " ", raw).strip()
         if not line:
@@ -354,7 +356,16 @@ def parse_pdf_text(text):
         v = parse_num(amt_s)
         if v is None:
             continue
-        printed_neg = v < 0 or bool(re.search(r"\bCR\b", amt_s, re.I))
+        if abs(v) < 0.005:
+            continue  # cancelled or zero lines
+        found.append((d, desc, v, v < 0 or bool(re.search(r"\bCR\b", amt_s, re.I)), section))
+
+    # A statement that prints most amounts with minus signs already says which way the money went.
+    signed = sum(1 for f in found if f[3]) > 0.3 * len(found) if found else False
+    if signed:
+        is_card = False
+    out = []
+    for d, desc, v, printed_neg, section in found:
         mag = abs(v)
         if is_card:
             # card statements print charges as positive and credits as negative
